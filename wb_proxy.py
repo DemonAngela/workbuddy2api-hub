@@ -13558,6 +13558,7 @@ def runtime_settings_view():
         "codearts_pricing_estimate": wb_settings.codearts_pricing_estimate_enabled(ACCOUNTS_DIR),
         "raccoon_pricing_estimate": wb_settings.raccoon_pricing_estimate_enabled(ACCOUNTS_DIR),
         "stats_model_aliases": wb_settings.stats_model_aliases(ACCOUNTS_DIR),
+        "model_reasoning_efforts": wb_settings.model_reasoning_efforts(ACCOUNTS_DIR),
         # 客户端直连用的两张表：claude-* 前缀映射、推理档位别名。返回生效值
         # （环境变量与内置默认已合并），面板只需展示与覆盖。
         "claude_aliases": wb_settings.effective_claude_aliases(ACCOUNTS_DIR),
@@ -13598,6 +13599,12 @@ def runtime_settings_view():
             wb_settings.daily_chat_prefer_flash(ACCOUNTS_DIR),
         "cn_rewards_random_enabled":
             wb_settings.cn_rewards_random_enabled(ACCOUNTS_DIR),
+        "checkin_delay_min":
+            wb_settings.checkin_delay_range(ACCOUNTS_DIR)[0],
+        "checkin_delay_max":
+            wb_settings.checkin_delay_range(ACCOUNTS_DIR)[1],
+        "checkin_jitter_minutes":
+            wb_settings.checkin_jitter_minutes(ACCOUNTS_DIR),
         "daily_chat_budget": wb_settings.daily_chat_budget(
             ACCOUNTS_DIR, default=wb_accounts.WEB_BUDGET_DEFAULT),
         "daily_chat_budget_default": wb_accounts.WEB_BUDGET_DEFAULT,
@@ -13690,7 +13697,7 @@ def runtime_settings_view():
         "usage_dir": USAGE_DIR,
         "settings_file": wb_settings.settings_path(ACCOUNTS_DIR),
         "settings_parse_error": wb_settings.settings_load_error(ACCOUNTS_DIR),
-"version": "2.5.0",
+"version": "2.5.1",
     }
 def current_account():
     """Account used for display purposes (health / usage summaries)."""
@@ -17915,8 +17922,18 @@ def build_upstream_body(payload):
     # sub-bridge) never pass the request handler, so the normalisation happens
     # here as well; it is idempotent, so an already-rewritten request is a no-op.
     payload = dict(payload)
+    configured_effort = wb_settings.apply_model_reasoning_effort(
+        payload, model, accounts_dir=ACCOUNTS_DIR)
     _normalize_effort_in_body(payload, model)
     payload = map_reasoning_effort(payload, model)
+    if configured_effort == "none":
+        reasoning = model_reasoning_meta(model) or {}
+        if reasoning.get("canDisableThinking") is False:
+            fallback = _fallback_effort(reasoning)
+            if fallback:
+                payload["reasoning_effort"] = fallback
+                payload.pop("thinking", None)
+        ensure_explicit_effort(payload, model)
     # Resolve the effective thinking state before the backfill below: while
     # thinking is on, the upstream requires reasoning_content on every
     # assistant message, whether or not the client kept a reasoning trace.
@@ -17936,9 +17953,10 @@ def build_upstream_body(payload):
     # one the upstream sees, with the client's fingerprint-y system text gone.
     messages = apply_prompt_mode(messages)
     messages = sanitize_messages(messages)
-    messages = backfill_reasoning_content(
-        messages, model, thinking_enabled=thinking_enabled
-    )
+    if configured_effort != "none" or effort != "none":
+        messages = backfill_reasoning_content(
+            messages, model, thinking_enabled=thinking_enabled
+        )
     if not messages or (messages[0].get("role") != "system"):
         messages = [{"role": "system", "content": SYSTEM_PROMPT}] + messages
     body = dict(payload)
@@ -22486,6 +22504,9 @@ def responses_to_chat(payload, compaction=False):
         effort = payload.get("reasoning_effort")
     if effort:
         chat["reasoning_effort"] = effort
+    elif wb_settings.has_explicit_reasoning(payload) or (
+            isinstance(reasoning, dict) and "effort" in reasoning):
+        chat["_explicit_reasoning"] = True
     # 合并顶层 tools 和 input 列表中的 additional_tools 条目（新版 Codex Desktop 0.162+ 特征）
     raw_tools = []
     if isinstance(payload.get("tools"), list):
@@ -22910,6 +22931,8 @@ def messages_to_chat(payload):
     effort = anthropic_effort_from_messages(payload)
     if effort:
         chat["reasoning_effort"] = effort
+    elif wb_settings.has_explicit_reasoning(payload):
+        chat["_explicit_reasoning"] = True
     messages = []
     system = _anthropic_system_text(payload.get("system"))
     if skipped:
@@ -24313,7 +24336,7 @@ class Handler(BaseHTTPRequestHandler):
             super().finish()
         except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
             pass
-    server_version = "wb-proxy/2.5.0"
+    server_version = "wb-proxy/2.5.1"
     def log_message(self, fmt, *args):
         # 静默过滤前端看板高频定时心跳的正常 200 GET 请求（/logs、/usage、/accounts 轮询等）
         # 避免自增死循环刷屏与日志污染。遇 4xx/5xx 异常或所有非 GET 业务操作依然如实记录。
@@ -29289,6 +29312,12 @@ class Handler(BaseHTTPRequestHandler):
                                    "invalid_request_error")
             reply["raccoon_pricing_estimate"] = \
                 wb_settings.set_raccoon_pricing_estimate_enabled(ACCOUNTS_DIR, raw)
+        if "model_reasoning_efforts" in payload:
+            try:
+                reply["model_reasoning_efforts"] = wb_settings.set_model_reasoning_efforts(
+                    ACCOUNTS_DIR, payload["model_reasoning_efforts"])
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
         if "stats_model_aliases" in payload:
             raw = payload.get("stats_model_aliases")
             if not isinstance(raw, dict):
@@ -29490,6 +29519,23 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 reply["cn_rewards_random_enabled"] = wb_settings.set_cn_rewards_random_enabled(
                     ACCOUNTS_DIR, payload["cn_rewards_random_enabled"])
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
+        if "checkin_delay_min" in payload or "checkin_delay_max" in payload:
+            cur_min, cur_max = wb_settings.checkin_delay_range(ACCOUNTS_DIR)
+            raw_min = payload.get("checkin_delay_min", cur_min)
+            raw_max = payload.get("checkin_delay_max", cur_max)
+            try:
+                lo, hi = wb_settings.set_checkin_delay_range(
+                    ACCOUNTS_DIR, raw_min, raw_max)
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
+            reply["checkin_delay_min"] = lo
+            reply["checkin_delay_max"] = hi
+        if "checkin_jitter_minutes" in payload:
+            try:
+                reply["checkin_jitter_minutes"] = wb_settings.set_checkin_jitter_minutes(
+                    ACCOUNTS_DIR, payload["checkin_jitter_minutes"])
             except ValueError as exc:
                 return self._error(400, str(exc), "invalid_request_error")
         if "daily_chat_prefer_flash" in payload:
@@ -31458,14 +31504,38 @@ class Handler(BaseHTTPRequestHandler):
                          and not a.uses_enterprise_billing()])
         targets = [a for a in targets if a is not None]
         results = []
-        for account in targets:
-            if account is None:
-                continue
-            res = account.checkin(trigger="manual")
-            nick = account.nickname or account.uid[:8]
-            add_log_entry(f"[任务福利] 账号 [{nick}] 每日签到: {res.get('msg') if res.get('ok') else res.get('error')}",
-                          level="INFO" if res.get("ok") else "WARN", tag="tasks")
-            results.append({"uid": account.uid, "nickname": account.nickname, **res})
+        if uid:
+            for account in targets:
+                res = account.checkin(trigger="manual")
+                nick = account.nickname or account.uid[:8]
+                add_log_entry(f"[任务福利] 账号 [{nick}] 每日签到: {res.get('msg') if res.get('ok') else res.get('error')}",
+                              level="INFO" if res.get("ok") else "WARN", tag="tasks")
+                results.append({"uid": account.uid, "nickname": account.nickname, **res})
+        else:
+            force_all = payload.get("force") is True
+            pending = []
+            for account in targets:
+                if not force_all and not account.can_checkin():
+                    results.append({
+                        "uid": account.uid,
+                        "nickname": account.nickname,
+                        "ok": True,
+                        "state": "already",
+                        "msg": "今天已签到（已跳过）",
+                    })
+                else:
+                    pending.append(account)
+            random.shuffle(pending)
+            for idx, account in enumerate(pending):
+                if idx > 0:
+                    delay = wb_settings.sample_checkin_delay(ACCOUNTS_DIR)
+                    if delay > 0:
+                        time.sleep(delay)
+                res = account.checkin(trigger="manual")
+                nick = account.nickname or account.uid[:8]
+                add_log_entry(f"[任务福利] 账号 [{nick}] 每日签到: {res.get('msg') if res.get('ok') else res.get('error')}",
+                              level="INFO" if res.get("ok") else "WARN", tag="tasks")
+                results.append({"uid": account.uid, "nickname": account.nickname, **res})
         return self._json_panel(200, {"results": results, "accounts": account_views()})
 
     def _route_accounts_daily_chat(self, payload):
