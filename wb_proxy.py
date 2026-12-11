@@ -31386,7 +31386,9 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(exc, wb_raccoon.RaccoonBadRequest):
             return self._error(400, str(exc), "invalid_request_error")
         if isinstance(exc, wb_raccoon.RaccoonAuthError):
-            return self._error(401, str(exc), "invalid_request_error")
+            # HTTP 401 is reserved for panel auth; returning 401 for an upstream
+            # Raccoon token failure would make postJSON() call panelSessionLost().
+            return self._error(502, str(exc), "invalid_request_error")
         return self._error(502, str(exc), "invalid_request_error")
 
     def _handle_raccoon(self, path, payload):
